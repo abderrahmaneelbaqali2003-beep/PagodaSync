@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react'
-import { Barcode as BarcodeIcon, Boxes, ExternalLink, Gauge, History, Layers3, PackageCheck } from 'lucide-react'
+import { Barcode as BarcodeIcon, Boxes, CircleCheck, CircleDashed, ExternalLink, Gauge, Grid2X2, History, PackageCheck } from 'lucide-react'
 import { Link, NavLink, Route, Routes } from 'react-router-dom'
 import { api, barcodeNotice } from './api'
 import type { Change, Pagoda, Port, Wire } from './api'
-import { Barcode, HistoryTable, Modal, PortGrid, WireDetail } from './components'
+import { Barcode, Brand, DemoBadge, HistoryTable, Modal, PortGrid, WireDetail } from './components'
 
 type Inventory = { pagodas: Pagoda[]; wires: Wire[]; ports: Port[][]; history: Change[] }
 
@@ -19,15 +19,23 @@ function Dashboard({ data }: { data: Inventory }) {
   const ports = data.ports.flat()
   const assigned = ports.filter(port => port.wire).length
   const stats = [
-    ['Pagodas', data.pagodas.length], ['Ports', ports.length], ['Ports affectés', assigned],
-    ['Ports libres', ports.length - assigned], ['Références disponibles', data.wires.length],
+    { label: 'Pagodas', value: data.pagodas.length, Icon: Boxes },
+    { label: 'Ports', value: ports.length, Icon: Grid2X2 },
+    { label: 'Ports affectés', value: assigned, Icon: CircleCheck, tone: 'success' },
+    { label: 'Ports libres', value: ports.length - assigned, Icon: CircleDashed },
+    { label: 'Références disponibles', value: data.wires.length, Icon: BarcodeIcon },
   ]
   return <>
     <h1>Tableau de bord</h1>
-    <div className="stats">{stats.map(([label, value]) => <div className="stat" key={label}>
-      <span>{label}</span><strong>{value}</strong>
-    </div>)}</div>
-    <section className="panel"><h2>Dernières modifications</h2><HistoryTable changes={data.history.slice(0, 5)} /></section>
+    <dl className="stats">{stats.map(({ label, value, Icon, tone }) => <div className="stat" key={label}>
+      <dt>{label}</dt>
+      <dd>{value}</dd>
+      <span className="stat-icon" data-tone={tone}><Icon size={20} aria-hidden="true" /></span>
+    </div>)}</dl>
+    <section className="panel">
+      <header className="panel-header"><h2>Dernières modifications</h2><Link to="/admin/historique">Voir l’historique</Link></header>
+      <HistoryTable changes={data.history.slice(0, 5)} />
+    </section>
   </>
 }
 
@@ -42,10 +50,10 @@ function Wires({ wires }: { wires: Wire[] }) {
     <div className="panel table-scroll"><table>
       <thead><tr>{['Référence', 'Projet', 'Valeur encodée', 'Symbologie', 'Code-barres'].map(label => <th key={label}>{label}</th>)}</tr></thead>
       <tbody>{matches.map(wire => <tr key={wire.id}>
-        <td><strong>{wire.reference}</strong></td><td>{wire.project}</td><td>{wire.barcode_value}</td><td>{wire.barcode_type}</td>
+        <td><strong className="wire-reference">{wire.reference}</strong></td><td>{wire.project}</td><td className="wire-reference">{wire.barcode_value}</td><td><span className="code-tag">{wire.barcode_type}</span></td>
         <td><button className="barcode-button" onClick={() => setDetail(wire)} aria-label={'Agrandir ' + wire.reference}><Barcode wire={wire} /></button></td>
       </tr>)}</tbody>
-    </table>{!matches.length && <p>Aucune référence trouvée.</p>}</div>
+    </table>{!matches.length && <p className="empty-state">Aucune référence trouvée.</p>}</div>
     {detail && <WireDetail wire={detail} close={() => setDetail(null)} />}
   </>
 }
@@ -125,6 +133,7 @@ export function Admin() {
   const [error, setError] = useState('')
   const [revision, setRevision] = useState(0)
   const reload = () => setRevision(value => value + 1)
+  useEffect(() => { document.title = 'PagodaSync Admin' }, [])
   useEffect(() => {
     let active = true
     getInventory().then(result => { if (active) { setData(result); setError('') } })
@@ -139,15 +148,14 @@ export function Admin() {
   ]
   return <div className="shell">
     <aside className="sidebar">
-      <Link to="/admin" className="brand"><Layers3 aria-hidden="true" />PagodaSync</Link>
-      <p>Digital Wire Labeling &amp; Pagoda Management System</p>
+      <Link to="/admin" className="sidebar-brand" aria-label="PagodaSync – tableau de bord"><Brand /></Link>
       <nav aria-label="Supervision">{navigation.map(({ to, icon: Icon, label }) =>
         <NavLink key={to} to={to} end><Icon size={19} aria-hidden="true" />{label}</NavLink>
       )}</nav>
       <Link className="display-link" to="/display/S03" target="_blank" rel="noopener"><ExternalLink size={17} />Écran opérateur S03</Link>
     </aside>
     <main className="workspace">
-      <div className="topbar"><span><PackageCheck size={18} /> Supervision</span><strong className="demo">DEMO - Non validé pour la production</strong></div>
+      <header className="topbar"><span className="area-label"><PackageCheck size={18} aria-hidden="true" />Supervision</span><DemoBadge /></header>
       <div className="content">
         {error && <p className="error" role="alert">{error} <button className="secondary" onClick={reload}>Réessayer</button></p>}
         {data ? <Routes>

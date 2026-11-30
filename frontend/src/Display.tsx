@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react'
-import { Layers3, Maximize, Radio } from 'lucide-react'
+import { Clock3, Maximize, Minimize, Radio } from 'lucide-react'
 import { useParams } from 'react-router-dom'
 import { api, barcodeNotice, dateTime } from './api'
 import type { Pagoda, Port } from './api'
-import { Barcode, Modal, PortGrid } from './components'
+import { Barcode, Brand, DemoBadge, Modal, PortGrid } from './components'
 
 function useDisplay(code: string) {
   const [pagoda, setPagoda] = useState<Pagoda | null>(null)
@@ -86,7 +86,15 @@ export function Display() {
   const { pagoda, ports, status, updated, error } = useDisplay(code.toUpperCase())
   const [selected, setSelected] = useState<number | null>(null)
   const [fullscreenError, setFullscreenError] = useState('')
+  const [isFullscreen, setIsFullscreen] = useState(() => Boolean(document.fullscreenElement))
   const port = ports.find(item => item.id === selected)
+
+  useEffect(() => { document.title = 'PagodaSync Display' }, [])
+  useEffect(() => {
+    const updateFullscreen = () => setIsFullscreen(Boolean(document.fullscreenElement))
+    document.addEventListener('fullscreenchange', updateFullscreen)
+    return () => document.removeEventListener('fullscreenchange', updateFullscreen)
+  }, [])
 
   async function fullscreen() {
     setFullscreenError('')
@@ -98,21 +106,30 @@ export function Display() {
 
   return <main className="operator">
     <header className="operator-top">
-      <div>
-        <div className="brand"><Layers3 aria-hidden="true" />PagodaSync</div>
-        <h1>Pagoda {pagoda?.code ?? code.toUpperCase()}</h1>
-        {pagoda && <p>Projet {pagoda.project} · Zone {pagoda.zone} · Affectations provisoires</p>}
-      </div>
+      <Brand />
       <div className="operator-controls">
-        <strong className="demo">DEMO - Non validé pour la production</strong>
-        <button className="secondary" onClick={() => void fullscreen()}><Maximize size={18} />Plein écran</button>
+        <DemoBadge />
+        <button className="secondary" onClick={() => void fullscreen()}>
+          {isFullscreen ? <Minimize size={18} aria-hidden="true" /> : <Maximize size={18} aria-hidden="true" />}
+          {isFullscreen ? 'Quitter le plein écran' : 'Plein écran'}
+        </button>
       </div>
     </header>
-    <div className="sync" role="status"><span className={status === 'Connecté' ? 'online' : ''}><Radio size={19} />{status}</span>
-      <span>Dernière synchronisation {updated ? dateTime(updated) : '—'}</span></div>
-    {error && <p role="alert" className="error">{error}</p>}
-    {fullscreenError && <p role="alert" className="error">{fullscreenError}</p>}
-    {!!ports.length && <PortGrid ports={ports} select={item => setSelected(item.id)} operator />}
+    <div className="operator-content">
+      <section className="display-summary" aria-labelledby="display-title">
+        <div>
+          <h1 id="display-title">Pagoda {pagoda?.code ?? code.toUpperCase()}</h1>
+          {pagoda && <p>Projet {pagoda.project} · Zone {pagoda.zone} · Affectations provisoires</p>}
+        </div>
+        <div className="sync" role="status">
+          <span className="connection" data-status={status}><Radio size={17} aria-hidden="true" />{status}</span>
+          <span className="sync-time"><Clock3 size={16} aria-hidden="true" />Dernière synchronisation {updated ? dateTime(updated) : '—'}</span>
+        </div>
+      </section>
+      {error && <p role="alert" className="error">{error}</p>}
+      {fullscreenError && <p role="alert" className="error">{fullscreenError}</p>}
+      {!!ports.length && <PortGrid ports={ports} select={item => setSelected(item.id)} operator />}
+    </div>
     {port && <Modal title={'Port ' + port.code} close={() => setSelected(null)}>
       {port.wire ? <><p className="notice">{barcodeNotice}</p><Barcode wire={port.wire} large /></> : <p>Libre</p>}
       <div className="actions"><button className="primary" onClick={() => setSelected(null)}>Retour à la grille</button></div>

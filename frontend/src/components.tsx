@@ -1,8 +1,28 @@
 import { useLayoutEffect, useRef } from 'react'
 import type { ReactNode } from 'react'
+import { History, TriangleAlert } from 'lucide-react'
 import JsBarcode from 'jsbarcode'
+import yazakiLogo from './assets/yazaki-logo.jpg'
 import type { Change, Port, Wire } from './api'
 import { barcodeNotice, dateTime } from './api'
+
+export function Brand() {
+  return <div className="brand">
+    <div className="brand-plate">
+      <div className="brand-crop">
+        <img src={yazakiLogo} width={1096} height={612} alt="Yazaki" />
+      </div>
+    </div>
+    <div className="brand-text">
+      <span className="brand-name">PagodaSync</span>
+      <span className="brand-subtitle">Digital Wire Labeling &amp; Pagoda Management System</span>
+    </div>
+  </div>
+}
+
+export function DemoBadge() {
+  return <strong className="demo"><TriangleAlert size={15} aria-hidden="true" />DEMO - Non validé pour la production</strong>
+}
 
 export function Barcode({ wire, large = false, exportable = false }: { wire: Wire; large?: boolean; exportable?: boolean }) {
   const svg = useRef<SVGSVGElement>(null)
@@ -38,7 +58,7 @@ export function Modal({ title, children, close }: { title: string; children: Rea
   useLayoutEffect(() => { dialog.current?.showModal() }, [])
   return <dialog ref={dialog} onCancel={event => { event.preventDefault(); close() }} aria-label={title}>
     <header className="section-head"><h2>{title}</h2><button className="secondary" onClick={close}>Fermer</button></header>
-    {children}
+    <div className="dialog-body">{children}</div>
   </dialog>
 }
 
@@ -58,11 +78,11 @@ export function PortGrid({ ports, select, operator = false }: { ports: Port[]; s
 }
 
 export function HistoryTable({ changes }: { changes: Change[] }) {
-  return changes.length === 0 ? <p className="muted">Aucune modification enregistrée.</p> :
+  return changes.length === 0 ? <div className="empty-state"><History size={21} aria-hidden="true" /><p>Aucune modification enregistrée.</p></div> :
     <div className="table-scroll"><table>
       <thead><tr>{['Pagoda', 'Port', 'Ancienne référence', 'Nouvelle référence', 'Date et heure', 'Utilisateur'].map(label => <th key={label}>{label}</th>)}</tr></thead>
       <tbody>{changes.map(change => <tr key={change.id}>
-        <td>{change.pagoda}</td><td>{change.port}</td><td>{change.old_reference ?? 'Libre'}</td>
+        <td>{change.pagoda}</td><td><span className="code-tag">{change.port}</span></td><td>{change.old_reference ?? 'Libre'}</td>
         <td>{change.new_reference ?? 'Libre'}</td><td>{dateTime(change.changed_at)}</td><td>{change.changed_by}</td>
       </tr>)}</tbody>
     </table></div>
