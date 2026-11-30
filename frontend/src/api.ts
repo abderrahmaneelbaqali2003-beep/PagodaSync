@@ -1,4 +1,8 @@
-export type Wire = { id: number; reference: string; project: string; barcode_value: string; barcode_type: string }
+export type Wire = {
+  id: number; reference: string; project: string; barcode_value: string; barcode_type: string;
+  wire_type: string | null; color_1: string | null; color_2: string | null; length: string | null;
+  storage_type: string | null; address_3level: string | null; outside_pagoda: boolean | null
+}
 export type Pagoda = { id: number; name: string; code: string; project: string; zone: string; status: string }
 export type Port = { id: number; level: string; code: string; capacity: number; wire: Wire | null }
 export type Change = {
@@ -17,4 +21,3 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const dateTime = (value: string) => new Date(value).toLocaleString('fr-FR')
 export const barcodeNotice = 'Codes-barres de démonstration : format et valeurs à confirmer par IE.'
-

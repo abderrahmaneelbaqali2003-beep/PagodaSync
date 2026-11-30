@@ -1,8 +1,10 @@
-import csv
+import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
-from sqlalchemy import CheckConstraint, ForeignKey, UniqueConstraint, create_engine, event, select
+from sqlalchemy import CheckConstraint, ForeignKey, UniqueConstraint, create_engine, event, inspect
+from sqlalchemy.engine import URL
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 
@@ -30,6 +32,17 @@ class Wire(Base):
     barcode_type: Mapped[str] = mapped_column(CheckConstraint("barcode_type = 'CODE128'"))
     family: Mapped[str | None]
     created_at: Mapped[str] = mapped_column(default=now)
+
+
+class WireSourceDetail(Base):
+    __tablename__ = "wire_source_details"
+    wire_reference_id: Mapped[int] = mapped_column(ForeignKey("wire_references.id"), primary_key=True)
+    wire_type: Mapped[str | None]
+    color_1: Mapped[str | None]
+    color_2: Mapped[str | None]
+    length: Mapped[str | None]
+    storage_type: Mapped[str | None]
+    address_3level: Mapped[str | None]
 
 
 class Pagoda(Base):
@@ -72,12 +85,17 @@ class History(Base):
 
 
 ROOT = Path(__file__).resolve().parents[2]
-SOURCE = ROOT / "data" / "wires_test_EK0_10_references.csv"
-DATABASE = ROOT / "data" / "pagodasync.sqlite3"
+LEGACY_DATABASE = ROOT / "data" / "pagodasync.sqlite3"
+DEFAULT_DATABASE = ROOT / "data" / "pagodasync_EK0_229.sqlite3"
+DATABASE = Path(os.environ.get("PAGODASYNC_DATABASE", DEFAULT_DATABASE)).resolve()
+
+
+def is_pagoda_address(address):
+    return bool(address and re.fullmatch(r"EK0-S0[1-7][ABC]0[1-7]", address))
 
 
 def create_database(path):
-    engine = create_engine(f"sqlite:///{path}", connect_args={"check_same_thread": False})
+    engine = create_engine(URL.create("sqlite", database=str(path)), connect_args={"check_same_thread": False})
 
     @event.listens_for(engine, "connect")
     def enable_foreign_keys(connection, _record):
@@ -86,60 +104,9 @@ def create_database(path):
     return engine, sessionmaker(engine, expire_on_commit=False)
 
 
-def read_seed(path):
-    if not path.is_file():
-        raise RuntimeError(f"CSV introuvable. Placez le fichier ici : {path}")
-    required = {"reference", "pagoda", "niveau", "port", "barcode_value", "barcode_type"}
-    rows = []
-    references = set()
-    slots = set()
-    with path.open(encoding="utf-8-sig", newline="") as stream:
-        reader = csv.DictReader(stream)
-        if not required.issubset(reader.fieldnames or []):
-            raise ValueError(f"Colonnes CSV obligatoires : {', '.join(sorted(required))}")
-        for number, row in enumerate(reader, 2):
-            fields = {key: (row.get(key) or "").strip() for key in required}
-            reference = fields["reference"]
-            value = fields["barcode_value"]
-            level = fields["niveau"]
-            position = fields["port"]
-            if (
-                fields["pagoda"] != "S03" or level not in {"A", "B", "C"}
-                or position not in {str(n) for n in range(1, 8)}
-                or not reference or not value or not all(32 <= ord(char) <= 126 for char in value)
-                or fields["barcode_type"] != "CODE128"
-                or reference in references or (level, position) in slots
-            ):
-                raise ValueError(f"Données EK0 invalides ou dupliquées, ligne CSV {number}")
-            references.add(reference)
-            slots.add((level, position))
-            rows.append((reference, level, int(position), value))
-    if len(rows) != 10:
-        raise ValueError("Le CSV EK0 doit contenir exactement 10 références distinctes.")
-    return rows
-
-
-def initialize(engine, sessions, source):
-    rows = read_seed(source)
-    Base.metadata.create_all(engine)
-    with sessions.begin() as db:
-        db.connection().exec_driver_sql("BEGIN IMMEDIATE")
-        if db.scalar(select(Pagoda.id).where(Pagoda.code == "S03")) is not None:
-            return
-        project = Project(code="EK0", name="EK0")
-        db.add(project)
-        db.flush()
-        pagoda = Pagoda(code="S03", project_id=project.id, zone="P1", name="Pagoda S03", status="PROVISOIRE")
-        db.add(pagoda)
-        db.flush()
-        ports = {
-            (level, pos): Port(pagoda_id=pagoda.id, level=level, position=pos)
-            for level in ("A", "B", "C") for pos in range(1, 8)
-        }
-        db.add_all(ports.values())
-        for reference, level, position, value in rows:
-            wire = Wire(reference=reference, project_id=project.id, barcode_value=value, barcode_type="CODE128")
-            db.add(wire)
-            db.flush()
-            db.add(Assignment(port_id=ports[level, position].id, wire_reference_id=wire.id))
-
+def verify_schema(engine):
+    tables = set(inspect(engine).get_table_names())
+    required = set(Base.metadata.tables) - {WireSourceDetail.__tablename__}
+    if missing := required - tables:
+        raise RuntimeError(f"Schéma PagodaSync incomplet : {', '.join(sorted(missing))}")
+    return WireSourceDetail.__tablename__ in tables

@@ -1,25 +1,33 @@
 import asyncio
 from collections import defaultdict
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Annotated
 
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import literal, select
 
-from .database import DATABASE, SOURCE, Assignment, History, Pagoda, Port, Project, Wire, create_database, initialize, now
+from .database import (
+    DATABASE, Assignment, History, Pagoda, Port, Project, Wire, WireSourceDetail,
+    create_database, is_pagoda_address, now, verify_schema,
+)
 
 
 class AssignmentUpdate(BaseModel):
     wire_reference_id: Annotated[int, Field(strict=True, gt=0)] | None
 
 
-def wire_data(wire, project):
-    return {
+def wire_data(wire, project, detail=None):
+    data = {
         "id": wire.id, "reference": wire.reference, "project_id": wire.project_id,
         "project": project, "barcode_value": wire.barcode_value,
         "barcode_type": wire.barcode_type, "family": wire.family, "created_at": wire.created_at,
     }
+    fields = ("wire_type", "color_1", "color_2", "length", "storage_type", "address_3level")
+    data.update({field: (getattr(detail, field) or None) if detail else None for field in fields})
+    data["outside_pagoda"] = not is_pagoda_address(detail.address_3level) if detail else None
+    return data
 
 
 def pagoda_data(pagoda, project):
@@ -36,39 +44,59 @@ def require(db, model, identifier, message):
     return result
 
 
-def create_app(database=DATABASE, source=SOURCE):
+def create_app(database=DATABASE):
+    database = Path(database)
     engine, sessions = create_database(database)
     subscribers: dict[int, set[asyncio.Queue]] = defaultdict(set)
+    has_source_details = False
+
+    def with_wire_details(*columns):
+        if not has_source_details:
+            return select(*columns, literal(None))
+        return select(*columns, WireSourceDetail)
 
     @asynccontextmanager
     async def lifespan(_app):
-        initialize(engine, sessions, source)
+        nonlocal has_source_details
+        if not database.is_file():
+            raise RuntimeError(f"Base SQLite introuvable : {database}. Exécutez python -m app.import_ek0.")
         try:
+            has_source_details = verify_schema(engine)
             yield
         finally:
             engine.dispose()
 
-    app = FastAPI(title="PagodaSync", version="1.0.0", lifespan=lifespan)
+    app = FastAPI(title="PagodaSync", version="1.2.0", lifespan=lifespan)
 
     @app.get("/api/health")
     def health():
         return {"status": "ok"}
 
     @app.get("/api/wires")
-    def wires(q: str = "", project: str | None = None):
-        statement = select(Wire, Project.code).join(Project).order_by(Wire.reference)
+    def wires(q: str = "", project: str | None = None, wire_type: str | None = None,
+              storage_type: str | None = None):
+        if (wire_type or storage_type) and not has_source_details:
+            return []
+        statement = with_wire_details(Wire, Project.code).join(Project).order_by(Wire.reference)
+        if has_source_details:
+            statement = statement.outerjoin(WireSourceDetail, WireSourceDetail.wire_reference_id == Wire.id)
         if q.strip():
             statement = statement.where(Wire.reference.icontains(q.strip(), autoescape=True))
         if project:
             statement = statement.where(Project.code == project.upper())
+        if wire_type:
+            statement = statement.where(WireSourceDetail.wire_type == wire_type)
+        if storage_type:
+            statement = statement.where(WireSourceDetail.storage_type == storage_type)
         with sessions() as db:
-            return [wire_data(wire, code) for wire, code in db.execute(statement)]
+            return [wire_data(wire, code, detail) for wire, code, detail in db.execute(statement)]
 
     @app.get("/api/wires/{id}")
     def wire(id: int):
         with sessions() as db:
             result = require(db, Wire, id, "Référence introuvable")
-            return wire_data(result, db.get(Project, result.project_id).code)
+            detail = db.get(WireSourceDetail, id) if has_source_details else None
+            return wire_data(result, db.get(Project, result.project_id).code, detail)
 
     @app.get("/api/pagodas")
     def pagodas():
@@ -88,16 +116,17 @@ def create_app(database=DATABASE, source=SOURCE):
         with sessions() as db:
             result = require(db, Pagoda, id, "Pagoda introuvable")
             project = db.get(Project, result.project_id).code
-            rows = db.execute(
-                select(Port, Wire).outerjoin(Assignment, Assignment.port_id == Port.id)
-                .outerjoin(Wire, Wire.id == Assignment.wire_reference_id)
-                .where(Port.pagoda_id == id).order_by(Port.level, Port.position)
-            )
+            statement = (with_wire_details(Port, Wire).outerjoin(Assignment, Assignment.port_id == Port.id)
+                         .outerjoin(Wire, Wire.id == Assignment.wire_reference_id)
+                         .where(Port.pagoda_id == id).order_by(Port.level, Port.position))
+            if has_source_details:
+                statement = statement.outerjoin(WireSourceDetail, WireSourceDetail.wire_reference_id == Wire.id)
+            rows = db.execute(statement)
             return [{
                 "id": port.id, "level": port.level, "position": port.position,
                 "code": f"{port.level}{port.position:02}", "capacity": port.capacity,
-                "wire": wire_data(wire, project) if wire else None,
-            } for port, wire in rows]
+                "wire": wire_data(wire, project, detail) if wire else None,
+            } for port, wire, detail in rows]
 
     @app.put("/api/ports/{id}/assignment")
     async def update_assignment(id: int, update: AssignmentUpdate):
@@ -186,4 +215,3 @@ def create_app(database=DATABASE, source=SOURCE):
 
 
 app = create_app()
-

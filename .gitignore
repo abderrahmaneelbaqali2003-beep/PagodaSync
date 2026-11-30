@@ -3,5 +3,9 @@ __pycache__/
 .pytest_cache/
 *.sqlite3
 *.sqlite3-*
+/data/*
+/pagodasync_import_private/
+/exports/
+EK0_PagodaSync_*.zip
 node_modules/
 dist/
