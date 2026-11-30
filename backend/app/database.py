@@ -3,9 +3,10 @@ import re
 from datetime import datetime, timezone
 from pathlib import Path
 
-from sqlalchemy import CheckConstraint, ForeignKey, UniqueConstraint, create_engine, event, inspect
+from sqlalchemy import JSON, CheckConstraint, ForeignKey, UniqueConstraint, create_engine, event, inspect
 from sqlalchemy.engine import URL
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
+from sqlalchemy.schema import CreateTable
 
 
 def now():
@@ -84,6 +85,23 @@ class History(Base):
     changed_at: Mapped[str] = mapped_column(default=now)
 
 
+class AssignmentClearSnapshot(Base):
+    __tablename__ = "assignment_clear_snapshots"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    operation_id: Mapped[str | None] = mapped_column(unique=True)
+    pagoda_id: Mapped[int] = mapped_column(ForeignKey("pagodas.id"))
+    pagoda_code: Mapped[str]
+    project_id: Mapped[int] = mapped_column(ForeignKey("projects.id"))
+    project_code: Mapped[str]
+    affected_ports: Mapped[list[dict]] = mapped_column(JSON)
+    changed_at: Mapped[str]
+    changed_by: Mapped[str]
+
+
+ARCHIVE_TABLES = tuple(table for table in Base.metadata.sorted_tables
+                       if table is not AssignmentClearSnapshot.__table__)
+
+
 ROOT = Path(__file__).resolve().parents[2]
 LEGACY_DATABASE = ROOT / "data" / "pagodasync.sqlite3"
 DEFAULT_DATABASE = ROOT / "data" / "pagodasync_EK0_229.sqlite3"
@@ -106,7 +124,12 @@ def create_database(path):
 
 def verify_schema(engine):
     tables = set(inspect(engine).get_table_names())
-    required = set(Base.metadata.tables) - {WireSourceDetail.__tablename__}
+    required = {table.name for table in ARCHIVE_TABLES} - {WireSourceDetail.__tablename__}
     if missing := required - tables:
         raise RuntimeError(f"Schéma PagodaSync incomplet : {', '.join(sorted(missing))}")
     return WireSourceDetail.__tablename__ in tables
+
+
+def install_snapshot_schema(engine):
+    with engine.begin() as connection:
+        connection.execute(CreateTable(AssignmentClearSnapshot.__table__, if_not_exists=True))

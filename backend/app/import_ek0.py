@@ -12,7 +12,7 @@ from pathlib import Path
 
 from sqlalchemy import CheckConstraint, UniqueConstraint
 
-from .database import Base, DEFAULT_DATABASE, LEGACY_DATABASE, ROOT, is_pagoda_address
+from .database import ARCHIVE_TABLES, DEFAULT_DATABASE, LEGACY_DATABASE, ROOT, is_pagoda_address
 
 SOURCE_DB = "pagodasync_EK0_229.sqlite3"
 CATALOGUE = "ek0_229_references_codes_barres.csv"
@@ -40,7 +40,7 @@ def check_integrity(db):
 
 
 def validate_schema(db):
-    for table in Base.metadata.sorted_tables:
+    for table in ARCHIVE_TABLES:
         columns = db.execute("SELECT name, pk FROM pragma_table_info(?)", (table.name,)).fetchall()
         check(set(table.columns.keys()) <= {name for name, _ in columns},
               f"Colonnes SQLite manquantes : {table.name}")

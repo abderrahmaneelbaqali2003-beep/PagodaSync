@@ -67,6 +67,12 @@ npm.cmd run dev
 
 Pour vérifier le WebSocket, ouvrez S04 et une autre Pagoda dans deux onglets opérateur. Dans **Gestion des Pagodas**, choisissez S04, sélectionnez un port et confirmez une nouvelle affectation de démonstration. S04 s’actualise automatiquement, l’autre grille conserve ses références et la modification apparaît dans **Historique**. Arrêtez chaque serveur avec **Ctrl+C**.
 
+## Libération de tous les ports
+
+Dans **Gestion des Pagodas**, sélectionnez la Pagoda, cliquez sur **Libérer tous les ports** et saisissez son code exact. L’opération conserve le projet et le catalogue. Elle enregistre en SQLite un instantané des affectations et une entrée d’historique par port libéré. L’écran opérateur de la Pagoda se met à jour automatiquement.
+
+FastAPI ajoute la table `assignment_clear_snapshots` au premier démarrage après la mise à jour. La restauration des affectations depuis ces instantanés sera traitée séparément. La confirmation par code et le compte de démonstration sont destinés au laboratoire. Une authentification et une autorisation serveur seront nécessaires avant un usage en production.
+
 ## Retour arrière
 
 Arrêtez FastAPI. Dans PowerShell, depuis `backend`, démarrez-le en pointant vers l’ancienne base ou vers sa sauvegarde horodatée.

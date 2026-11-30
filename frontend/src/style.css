@@ -130,6 +130,9 @@
   .primary:hover:not(:disabled) { background: var(--action-red-hover); }
   .secondary { background: var(--surface); color: var(--ink); border-color: var(--line-strong); }
   .secondary:hover:not(:disabled) { background: var(--surface-soft); border-color: var(--ink-muted); }
+  .pagoda-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+  .danger-outline { border-color: var(--action-red); color: var(--action-red); }
+  .danger-outline:hover:not(:disabled) { border-color: var(--action-red-hover); background: var(--red-soft); }
   dialog { margin: auto; width: min(620px, calc(100% - 26px)); max-height: 90dvh; overflow: auto; padding: 0; background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-top: 4px solid var(--brand-red); border-radius: 12px; box-shadow: 0 18px 60px rgb(20 20 24 / 25%); }
   dialog::backdrop { background: rgb(23 23 27 / 65%); }
   .section-head { padding: 14px 18px; border-bottom: 1px solid var(--line); }

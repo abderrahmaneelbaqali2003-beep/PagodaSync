@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { Barcode as BarcodeIcon, Boxes, CircleCheck, CircleDashed, ExternalLink, Gauge, Grid2X2, History, LoaderCircle, PackageCheck, Search, TriangleAlert } from 'lucide-react'
+import { Barcode as BarcodeIcon, Boxes, CircleCheck, CircleDashed, ExternalLink, Gauge, Grid2X2, History, LoaderCircle, PackageCheck, Search, Trash2, TriangleAlert } from 'lucide-react'
 import { Link, NavLink, Route, Routes } from 'react-router-dom'
 import { api, barcodeNotice } from './api'
 import type { Change, Pagoda, Port, Wire } from './api'
@@ -171,9 +171,69 @@ function AssignmentEditor({ pagoda, port, wires, close, saved }: {
   </Modal>
 }
 
-function Management({ data, reload }: { data: Inventory; reload: () => void }) {
+function ClearPagodaDialog({ pagoda, total, assigned, close, saved }: {
+  pagoda: Pagoda; total: number; assigned: number; close: () => void; saved: (count: number) => void
+}) {
+  const [confirmation, setConfirmation] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const saving = useRef(false)
+  const operationId = useRef<string | undefined>(undefined)
+
+  async function clear() {
+    if (saving.current || confirmation !== pagoda.code) return
+    saving.current = true
+    setBusy(true)
+    setError('')
+    try {
+      operationId.current ??= crypto.randomUUID?.()
+      const result = await api<{ cleared_ports: number }>('/pagodas/' + pagoda.id + '/clear-assignments', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirmation, operation_id: operationId.current }),
+        signal: AbortSignal.timeout(15000),
+      })
+      saved(result.cleared_ports)
+    } catch (failure) {
+      if (failure instanceof TypeError || (failure instanceof DOMException && failure.name === 'TimeoutError')) {
+        setError('Connexion interrompue ou délai dépassé. Résultat non confirmé. Vous pouvez réessayer la même demande.')
+      } else {
+        setError(failure instanceof Error ? failure.message : 'La libération a échoué.')
+      }
+      saving.current = false
+      setBusy(false)
+    }
+  }
+
+  return <Modal title={'Libérer tous les ports · ' + pagoda.code} close={close} busy={busy}>
+    <dl className="port-details">
+      <div><dt>Pagoda</dt><dd>{pagoda.code}</dd></div>
+      <div><dt>Projet</dt><dd>{pagoda.project}</dd></div>
+      <div><dt>Nombre total de ports</dt><dd>{total}</dd></div>
+      <div><dt>Ports actuellement affectés</dt><dd>{assigned}</dd></div>
+      <div><dt>Ports à libérer</dt><dd>{assigned}</dd></div>
+    </dl>
+    <p className="notice">Cette action libérera tous les ports de la Pagoda sélectionnée. Les références seront conservées dans le catalogue.</p>
+    <form onSubmit={event => { event.preventDefault(); void clear() }}>
+      <label className="field">Saisissez le code exact {pagoda.code} pour confirmer
+        <input value={confirmation} onChange={event => setConfirmation(event.target.value)}
+          autoComplete="off" autoCapitalize="none" spellCheck={false} disabled={busy} />
+      </label>
+      {error && <p className="error" role="alert">{error}</p>}
+      <div className="actions">
+        <button className="secondary" type="button" disabled={busy} onClick={close}>Annuler</button>
+        <button className="primary" type="submit" disabled={busy || confirmation !== pagoda.code} aria-busy={busy}>
+          {busy && <LoaderCircle className="loading-icon" size={17} aria-hidden="true" />}
+          {busy ? 'Libération en cours…' : 'Confirmer la libération'}
+        </button>
+      </div>
+    </form>
+  </Modal>
+}
+
+function Management({ data, reload, emptied }: { data: Inventory; reload: () => void; emptied: (id: number) => void }) {
   const [index, setIndex] = useState(0)
   const [selected, setSelected] = useState<Port | null>(null)
+  const [clearing, setClearing] = useState(false)
   const [message, setMessage] = useState('')
   const [query, setQuery] = useState('')
   const pagoda = data.pagodas[index]
@@ -207,11 +267,23 @@ function Management({ data, reload }: { data: Inventory; reload: () => void }) {
       </button>)}
     </div>}
     <p className="notice">Affectations provisoires · Validation IE requise</p>
-    <Link className="secondary" to={'/display/' + pagoda.code} target="_blank" rel="noopener"><ExternalLink size={16} />Écran opérateur {pagoda.code}</Link>
+    <div className="pagoda-actions">
+      <Link className="secondary" to={'/display/' + pagoda.code} target="_blank" rel="noopener"><ExternalLink size={16} />Écran opérateur {pagoda.code}</Link>
+      <button className="secondary danger-outline" type="button" disabled={assigned === 0} onClick={() => setClearing(true)}>
+        <Trash2 size={16} aria-hidden="true" />Libérer tous les ports
+      </button>
+    </div>
     {message && <p className="success" role="status">{message}</p>}
     <PortGrid ports={ports} select={setSelected} matches={matchIds} />
     {selected && <AssignmentEditor pagoda={pagoda} port={selected} wires={data.wires.filter(wire => wire.project === pagoda.project)}
       close={() => setSelected(null)} saved={() => { setMessage('Affectation enregistrée.'); setSelected(null); reload() }} />}
+    {clearing && <ClearPagodaDialog pagoda={pagoda} total={ports.length} assigned={assigned} close={() => setClearing(false)}
+      saved={count => {
+        setMessage(count ? 'Tous les ports de la Pagoda ' + pagoda.code + ' ont été libérés.'
+          : 'Tous les ports de la Pagoda ' + pagoda.code + ' étaient déjà libres.')
+        setClearing(false)
+        emptied(pagoda.id)
+      }} />}
   </>
 }
 
@@ -252,6 +324,15 @@ export function Admin() {
     setLoading(true)
     setRevision(value => value + 1)
   }
+  function refreshAfterClear(pagodaId: number) {
+    setData(current => current && ({
+      ...current,
+      ports: current.ports.map((ports, index) => current.pagodas[index].id === pagodaId
+        ? ports.map(port => ({ ...port, wire: null })) : ports),
+    }))
+    reload()
+  }
+
   useEffect(() => { document.title = 'PagodaSync Admin' }, [])
   useEffect(() => {
     let active = true
@@ -292,7 +373,7 @@ export function Admin() {
         {data ? <Routes>
           <Route index element={<Dashboard data={data} />} />
           <Route path="references" element={<Wires wires={data.wires} />} />
-          <Route path="pagodas" element={<Management data={data} reload={reload} />} />
+          <Route path="pagodas" element={<Management data={data} reload={reload} emptied={refreshAfterClear} />} />
           <Route path="historique" element={<HistoryPage changes={data.history} />} />
           <Route path="*" element={<Link to="/admin">Retour au tableau de bord</Link>} />
         </Routes> : null}

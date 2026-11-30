@@ -1,5 +1,7 @@
+import json
 import sqlite3
 from contextlib import ExitStack, closing
+from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 
@@ -177,6 +179,132 @@ def test_upgrade_keeps_legacy_and_backup_and_rejects_reinstall(database, tmp_pat
     with pytest.raises(FileExistsError):
         install(DEFAULT_SOURCE, upgraded, database)
     assert upgraded.read_bytes() == upgraded_before
+
+
+def clear_all(client, pagoda, confirmation=None, operation_id=None):
+    return client.post(f"/api/pagodas/{pagoda['id']}/clear-assignments", json={
+        "confirmation": pagoda["code"] if confirmation is None else confirmation,
+        "operation_id": operation_id,
+    })
+
+
+def protected_rows(database):
+    tables = ("projects", "pagodas", "ports", "wire_references", "wire_source_details", "candidate_location_validation")
+    with closing(open_readonly(database)) as db:
+        return {table: db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall() for table in tables}
+
+
+def test_bulk_clear_keeps_catalogue_snapshot_history_and_other_pagodas(database):
+    protected = protected_rows(database)
+    with TestClient(create_app(database)) as client:
+        pagodas = client.get("/api/pagodas").json()
+        target = next(item for item in pagodas if item["code"] == "S05")
+        other = next(item for item in pagodas if item["code"] == "S04")
+        occupied = [port for port in pagoda_ports(client, target) if port["wire"]]
+        if len(occupied) == 21:
+            assert assign(client, occupied[-1], None).json() == {"changed": True}
+        affected = {port["id"]: port for port in pagoda_ports(client, target) if port["wire"]}
+        assert len(affected) == 20
+        # A pre-existing history entry must survive the bulk operation.
+        other_port = next(port for port in pagoda_ports(client, other) if port["wire"])
+        existing_wire = next(iter(affected.values()))["wire"]
+        assert assign(client, other_port, existing_wire["id"]).json() == {"changed": True}
+        other_ports = {item["id"]: pagoda_ports(client, item) for item in pagodas if item != target}
+        wires = client.get("/api/wires").json()
+        prior_history = client.get("/api/assignments/history").json()
+        with closing(open_readonly(database)) as db:
+            prior_times = dict(db.execute("SELECT port_id, updated_at FROM assignments"))
+        with client.websocket_connect(f"/ws/pagodas/{target['id']}") as display, \
+                client.websocket_connect(f"/ws/pagodas/{other['id']}") as other_display:
+            assert display.receive_json()["type"] == other_display.receive_json()["type"] == "ready"
+            response = clear_all(client, target)
+            assert response.status_code == 200
+            assert response.json() == {"success": True, "pagoda_id": target["id"], "cleared_ports": 20}
+            assert display.receive_json() == {
+                "type": "assignments.cleared", "pagoda_id": target["id"], "cleared_ports": 20
+            }
+            assert all(port["wire"] is None for port in pagoda_ports(client, target))
+            assert clear_all(client, target).json()["cleared_ports"] == 0
+            assert all(pagoda_ports(client, item) == other_ports[item["id"]] for item in pagodas if item != target)
+            assert client.get("/api/pagodas").json() == pagodas
+            assert client.get("/api/wires").json() == wires and len(wires) == 229
+            changes = client.get("/api/assignments/history").json()
+            assert changes[20:] == prior_history
+            history = {change["port"]: change for change in changes[:20]}
+            for port in affected.values():
+                change = history[port["code"]]
+                assert change["pagoda"] == target["code"]
+                assert change["old_reference"] == port["wire"]["reference"] and change["new_reference"] is None
+                assert change["action"] == "clear" and change["changed_by"] == "demo-supervisor"
+            # Preserve the isolation assertion without waiting for a message that must never arrive.
+            other_port = next(port for port in other_ports[other["id"]] if port["wire"])
+            assert assign(client, other_port, None).status_code == 200
+            assert other_display.receive_json() == {
+                "type": "assignment.changed", "pagoda_id": other["id"], "port_id": other_port["id"]
+            }
+    with TestClient(create_app(database)) as client:
+        ports = pagoda_ports(client, target)
+        assert len(ports) == 21 and all(port["wire"] is None for port in ports)
+        assert len(client.get("/api/assignments/history").json()) == len(prior_history) + 21
+    assert protected_rows(database) == protected
+    with closing(open_readonly(database)) as db:
+        check_integrity(db)
+        (row,) = db.execute("SELECT pagoda_id, pagoda_code, project_id, project_code, changed_at, changed_by, "
+                            "affected_ports FROM assignment_clear_snapshots").fetchall()
+        project_id = db.execute("SELECT id FROM projects WHERE code='EK0'").fetchone()[0]
+    assert row[:6] == (target["id"], target["code"], project_id, "EK0",
+                       changes[0]["changed_at"], "demo-supervisor")
+    assert json.loads(row[6]) == [{
+        "port_id": port["id"], "port_code": port["code"], "wire_reference_id": port["wire"]["id"],
+        "reference": port["wire"]["reference"], "updated_at": prior_times[port["id"]],
+    } for port in affected.values()]
+
+
+def test_bulk_clear_requires_the_exact_code(client):
+    target, other, *_ = client.get("/api/pagodas").json()
+    initial = pagoda_ports(client, target)
+    assert clear_all(client, {"id": 99999, "code": "S99"}).status_code == 404
+    for confirmation in (other["code"], target["code"].lower(), target["code"] + " "):
+        assert clear_all(client, target, confirmation=confirmation).status_code == 422
+    assert pagoda_ports(client, target) == initial
+    assert client.get("/api/assignments/history").json() == []
+
+
+def test_bulk_clear_replay_cannot_clear_a_new_assignment(client, database):
+    target = client.get("/api/pagodas").json()[0]
+    port = next(item for item in pagoda_ports(client, target) if item["wire"])
+    operation_id = str(uuid4())
+    with client.websocket_connect(f"/ws/pagodas/{target['id']}") as display:
+        assert display.receive_json()["type"] == "ready"
+        result = clear_all(client, target, operation_id=operation_id).json()
+        assert result["cleared_ports"] > 0
+        assert display.receive_json()["type"] == "assignments.cleared"
+        assert assign(client, port, port["wire"]["id"]).status_code == 200
+        assert display.receive_json()["type"] == "assignment.changed"
+        assert clear_all(client, target, operation_id=operation_id).json() == result
+        assert clear_all(client, target, operation_id=operation_id).json() == result
+        assert next(item for item in pagoda_ports(client, target) if item["id"] == port["id"]) == port
+        assert assign(client, port, None).status_code == 200
+        assert display.receive_json()["type"] == "assignment.changed"
+    with closing(open_readonly(database)) as db:
+        assert db.execute("SELECT count(*) FROM assignment_clear_snapshots").fetchone() == (1,)
+
+
+@pytest.mark.parametrize("failure_table", ["assignment_clear_snapshots", "assignment_history"])
+def test_bulk_clear_rolls_back_if_snapshot_or_history_fails(client, database, failure_table):
+    target = client.get("/api/pagodas").json()[0]
+    original = pagoda_ports(client, target)
+    with closing(sqlite3.connect(database)) as db:
+        db.execute(f"CREATE TRIGGER deny_write BEFORE INSERT ON {failure_table} "
+                   "BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END")
+        db.commit()
+    response = clear_all(client, target)
+    assert response.status_code == 503
+    assert "n’a pas pu être enregistrée" in response.json()["detail"]
+    assert pagoda_ports(client, target) == original
+    assert client.get("/api/assignments/history").json() == []
+    with closing(open_readonly(database)) as db:
+        assert db.execute("SELECT count(*) FROM assignment_clear_snapshots").fetchone() == (0,)
 
 
 def test_missing_database_and_private_source(tmp_path):

@@ -1,21 +1,88 @@
 import asyncio
+import logging
 from collections import defaultdict
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated
+from uuid import UUID
 
+from anyio import CancelScope
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
-from sqlalchemy import literal, select
+from sqlalchemy import delete, literal, select
+from sqlalchemy.exc import SQLAlchemyError
+from starlette.concurrency import run_in_threadpool
 
 from .database import (
-    DATABASE, Assignment, History, Pagoda, Port, Project, Wire, WireSourceDetail,
-    create_database, is_pagoda_address, now, verify_schema,
+    DATABASE, Assignment, AssignmentClearSnapshot, History, Pagoda, Port, Project, Wire, WireSourceDetail,
+    create_database, install_snapshot_schema, is_pagoda_address, now, verify_schema,
 )
+
+
+logger = logging.getLogger(__name__)
+DEMO_USER = "demo-supervisor"
 
 
 class AssignmentUpdate(BaseModel):
     wire_reference_id: Annotated[int, Field(strict=True, gt=0)] | None
+
+
+class ClearAssignmentsRequest(BaseModel):
+    confirmation: str
+    operation_id: UUID | None = None
+
+
+class ClearAssignmentsResult(BaseModel):
+    success: bool = True
+    pagoda_id: int
+    cleared_ports: int
+
+
+def clear_pagoda(sessions, pagoda_id, request):
+    with sessions.begin() as db:
+        db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+        pagoda = require(db, Pagoda, pagoda_id, "Pagoda introuvable")
+        if request.confirmation != pagoda.code:
+            raise HTTPException(422, "Le code de confirmation doit correspondre exactement à la Pagoda.")
+        operation_id = str(request.operation_id) if request.operation_id else None
+        if operation_id:
+            previous = db.scalar(select(AssignmentClearSnapshot)
+                                 .where(AssignmentClearSnapshot.operation_id == operation_id))
+            if previous:
+                if previous.pagoda_id != pagoda_id:
+                    raise HTTPException(409, "Cette demande concerne une autre Pagoda.")
+                return len(previous.affected_ports), False
+
+        assignments = db.execute(
+            select(Assignment, Port, Wire).select_from(Assignment)
+            .join(Port, Port.id == Assignment.port_id)
+            .join(Wire, Wire.id == Assignment.wire_reference_id)
+            .where(Port.pagoda_id == pagoda_id).order_by(Port.level, Port.position)
+        ).all()
+        if not assignments:
+            return 0, False
+
+        timestamp = now()
+        db.add(AssignmentClearSnapshot(
+            operation_id=operation_id, pagoda_id=pagoda.id, pagoda_code=pagoda.code,
+            project_id=pagoda.project_id, project_code=db.get(Project, pagoda.project_id).code,
+            changed_at=timestamp, changed_by=DEMO_USER,
+            affected_ports=[{
+                "port_id": port.id, "port_code": f"{port.level}{port.position:02}",
+                "wire_reference_id": wire.id, "reference": wire.reference,
+                "updated_at": assignment.updated_at,
+            } for assignment, port, wire in assignments],
+        ))
+        db.flush()
+        db.execute(delete(Assignment).where(Assignment.id.in_(
+            [assignment.id for assignment, _, _ in assignments]
+        )))
+        db.add_all([
+            History(port_id=port.id, old_wire_reference_id=wire.id, new_wire_reference_id=None,
+                    action="clear", changed_by=DEMO_USER, changed_at=timestamp)
+            for _, port, wire in assignments
+        ])
+    return len(assignments), True
 
 
 def wire_data(wire, project, detail=None):
@@ -50,6 +117,14 @@ def create_app(database=DATABASE):
     subscribers: dict[int, set[asyncio.Queue]] = defaultdict(set)
     has_source_details = False
 
+    def notify(pagoda_id, event):
+        for queue in subscribers.get(pagoda_id, ()):
+            if queue.full():
+                if event["type"] != "assignments.cleared":
+                    continue
+                queue.get_nowait()
+            queue.put_nowait(event)
+
     def with_wire_details(*columns):
         if not has_source_details:
             return select(*columns, literal(None))
@@ -62,6 +137,7 @@ def create_app(database=DATABASE):
             raise RuntimeError(f"Base SQLite introuvable : {database}. Exécutez python -m app.import_ek0.")
         try:
             has_source_details = verify_schema(engine)
+            install_snapshot_schema(engine)
             yield
         finally:
             engine.dispose()
@@ -153,11 +229,21 @@ def create_app(database=DATABASE):
                 db.add(Assignment(port_id=id, wire_reference_id=new_id, updated_at=timestamp))
             action = "remove" if new_id is None else "replace" if old_id is not None else "assign"
             db.add(History(port_id=id, old_wire_reference_id=old_id, new_wire_reference_id=new_id,
-                           action=action, changed_by="demo-supervisor", changed_at=timestamp))
-        for queue in subscribers.get(pagoda_id, ()):
-            if not queue.full():
-                queue.put_nowait({"type": "assignment.changed", "pagoda_id": pagoda_id, "port_id": id})
+                           action=action, changed_by=DEMO_USER, changed_at=timestamp))
+        notify(pagoda_id, {"type": "assignment.changed", "pagoda_id": pagoda_id, "port_id": id})
         return {"changed": True}
+
+    @app.post("/api/pagodas/{id}/clear-assignments")
+    async def clear_assignments(id: int, request: ClearAssignmentsRequest) -> ClearAssignmentsResult:
+        try:
+            cleared, changed = await run_in_threadpool(clear_pagoda, sessions, id, request)
+        except SQLAlchemyError:
+            logger.exception("La libération des ports de la Pagoda %s a échoué", id)
+            raise HTTPException(503, "La libération n’a pas pu être enregistrée. Réessayez.") from None
+
+        if changed:
+            notify(id, {"type": "assignments.cleared", "pagoda_id": id, "cleared_ports": cleared})
+        return ClearAssignmentsResult(pagoda_id=id, cleared_ports=cleared)
 
     @app.get("/api/assignments/history")
     def history(limit: Annotated[int, Query(ge=1, le=200)] = 50):
@@ -201,15 +287,16 @@ def create_app(database=DATABASE):
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 task.result()
-        except (WebSocketDisconnect, OSError):
+        except (WebSocketDisconnect, OSError, asyncio.CancelledError):
             pass
         finally:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
             subscribers[id].discard(queue)
             if not subscribers[id]:
                 subscribers.pop(id, None)
+            for task in tasks:
+                task.cancel()
+            with CancelScope(shield=True):
+                await asyncio.gather(*tasks, return_exceptions=True)
 
     return app
 
