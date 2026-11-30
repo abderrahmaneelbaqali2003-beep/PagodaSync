@@ -1,0 +1,189 @@
+import asyncio
+from collections import defaultdict
+from contextlib import asynccontextmanager
+from typing import Annotated
+
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+
+from .database import DATABASE, SOURCE, Assignment, History, Pagoda, Port, Project, Wire, create_database, initialize, now
+
+
+class AssignmentUpdate(BaseModel):
+    wire_reference_id: Annotated[int, Field(strict=True, gt=0)] | None
+
+
+def wire_data(wire, project):
+    return {
+        "id": wire.id, "reference": wire.reference, "project_id": wire.project_id,
+        "project": project, "barcode_value": wire.barcode_value,
+        "barcode_type": wire.barcode_type, "family": wire.family, "created_at": wire.created_at,
+    }
+
+
+def pagoda_data(pagoda, project):
+    return {
+        "id": pagoda.id, "code": pagoda.code, "name": pagoda.name,
+        "zone": pagoda.zone, "status": pagoda.status, "project": project,
+    }
+
+
+def require(db, model, identifier, message):
+    result = db.get(model, identifier)
+    if result is None:
+        raise HTTPException(404, message)
+    return result
+
+
+def create_app(database=DATABASE, source=SOURCE):
+    engine, sessions = create_database(database)
+    subscribers: dict[int, set[asyncio.Queue]] = defaultdict(set)
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        initialize(engine, sessions, source)
+        try:
+            yield
+        finally:
+            engine.dispose()
+
+    app = FastAPI(title="PagodaSync", version="1.0.0", lifespan=lifespan)
+
+    @app.get("/api/health")
+    def health():
+        return {"status": "ok"}
+
+    @app.get("/api/wires")
+    def wires(q: str = "", project: str | None = None):
+        statement = select(Wire, Project.code).join(Project).order_by(Wire.reference)
+        if q.strip():
+            statement = statement.where(Wire.reference.icontains(q.strip(), autoescape=True))
+        if project:
+            statement = statement.where(Project.code == project.upper())
+        with sessions() as db:
+            return [wire_data(wire, code) for wire, code in db.execute(statement)]
+
+    @app.get("/api/wires/{id}")
+    def wire(id: int):
+        with sessions() as db:
+            result = require(db, Wire, id, "Référence introuvable")
+            return wire_data(result, db.get(Project, result.project_id).code)
+
+    @app.get("/api/pagodas")
+    def pagodas():
+        with sessions() as db:
+            return [pagoda_data(pagoda, code) for pagoda, code in db.execute(
+                select(Pagoda, Project.code).join(Project).order_by(Pagoda.code)
+            )]
+
+    @app.get("/api/pagodas/{id}")
+    def pagoda(id: int):
+        with sessions() as db:
+            result = require(db, Pagoda, id, "Pagoda introuvable")
+            return pagoda_data(result, db.get(Project, result.project_id).code)
+
+    @app.get("/api/pagodas/{id}/ports")
+    def ports(id: int):
+        with sessions() as db:
+            result = require(db, Pagoda, id, "Pagoda introuvable")
+            project = db.get(Project, result.project_id).code
+            rows = db.execute(
+                select(Port, Wire).outerjoin(Assignment, Assignment.port_id == Port.id)
+                .outerjoin(Wire, Wire.id == Assignment.wire_reference_id)
+                .where(Port.pagoda_id == id).order_by(Port.level, Port.position)
+            )
+            return [{
+                "id": port.id, "level": port.level, "position": port.position,
+                "code": f"{port.level}{port.position:02}", "capacity": port.capacity,
+                "wire": wire_data(wire, project) if wire else None,
+            } for port, wire in rows]
+
+    @app.put("/api/ports/{id}/assignment")
+    async def update_assignment(id: int, update: AssignmentUpdate):
+        with sessions.begin() as db:
+            db.connection().exec_driver_sql("BEGIN IMMEDIATE")
+            port = require(db, Port, id, "Port introuvable")
+            pagoda_id = port.pagoda_id
+            new_id = update.wire_reference_id
+            if new_id is not None:
+                wire = require(db, Wire, new_id, "Référence introuvable")
+                if wire.project_id != db.get(Pagoda, pagoda_id).project_id:
+                    raise HTTPException(422, "Cette référence appartient à un autre projet")
+            active = db.scalar(select(Assignment).where(Assignment.port_id == id))
+            old_id = active.wire_reference_id if active else None
+            if old_id == new_id:
+                return {"changed": False}
+            timestamp = now()
+            if new_id is None:
+                db.delete(active)
+            elif active:
+                active.wire_reference_id = new_id
+                active.updated_at = timestamp
+            else:
+                db.add(Assignment(port_id=id, wire_reference_id=new_id, updated_at=timestamp))
+            action = "remove" if new_id is None else "replace" if old_id is not None else "assign"
+            db.add(History(port_id=id, old_wire_reference_id=old_id, new_wire_reference_id=new_id,
+                           action=action, changed_by="demo-supervisor", changed_at=timestamp))
+        for queue in subscribers.get(pagoda_id, ()):
+            if not queue.full():
+                queue.put_nowait({"type": "assignment.changed", "pagoda_id": pagoda_id, "port_id": id})
+        return {"changed": True}
+
+    @app.get("/api/assignments/history")
+    def history(limit: Annotated[int, Query(ge=1, le=200)] = 50):
+        with sessions() as db:
+            rows = db.execute(
+                select(History, Port, Pagoda.code).select_from(History)
+                .join(Port, Port.id == History.port_id).join(Pagoda, Pagoda.id == Port.pagoda_id)
+                .order_by(History.id.desc()).limit(limit)
+            )
+            return [{
+                "id": change.id, "pagoda": code, "port": f"{port.level}{port.position:02}",
+                "old_reference": db.get(Wire, change.old_wire_reference_id).reference
+                if change.old_wire_reference_id else None,
+                "new_reference": db.get(Wire, change.new_wire_reference_id).reference
+                if change.new_wire_reference_id else None,
+                "action": change.action, "changed_by": change.changed_by, "changed_at": change.changed_at,
+            } for change, port, code in rows]
+
+    @app.websocket("/ws/pagodas/{id}")
+    async def websocket(socket: WebSocket, id: int):
+        with sessions() as db:
+            exists = db.get(Pagoda, id) is not None
+        if not exists:
+            await socket.close(code=1008)
+            return
+        await socket.accept()
+        queue = asyncio.Queue(maxsize=1)
+        subscribers[id].add(queue)
+
+        async def send_updates():
+            await socket.send_json({"type": "ready", "pagoda_id": id})
+            while True:
+                await socket.send_json(await queue.get())
+
+        async def receive_until_closed():
+            while True:
+                await socket.receive_text()
+
+        tasks = [asyncio.create_task(send_updates()), asyncio.create_task(receive_until_closed())]
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                task.result()
+        except (WebSocketDisconnect, OSError):
+            pass
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            subscribers[id].discard(queue)
+            if not subscribers[id]:
+                subscribers.pop(id, None)
+
+    return app
+
+
+app = create_app()
+
